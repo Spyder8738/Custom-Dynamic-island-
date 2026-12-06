@@ -9,6 +9,7 @@ import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaMetadata;
 import android.media.session.*;
+import android.media.session.MediaController;
 import android.os.*;
 import android.text.TextUtils;
 import android.view.*;
