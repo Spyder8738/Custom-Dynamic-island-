@@ -23,6 +23,8 @@ public class IslandService extends AccessibilityService {
 
     // Distance from the top of the screen, in dp. Change to fit the camera.
     private static final int TOP = 5;
+    // Size of the small pill on the camera, in dp
+    private static final int MINI_W = 200, MINI_H = 32;
     // Space left on each side of the screen, in dp. Increase to make the island narrower.
     private static final int SIDE = 10;
     // Invisible touch area on the camera while collapsed, in dp
@@ -69,7 +71,10 @@ public class IslandService extends AccessibilityService {
                     hide();
                 }
             }
-            if (isSettled(m)) lastSong = song(m);
+            if (isSettled(m)) {
+                if (!lastSong.isEmpty() && !lastSong.startsWith(title(m) + "|")) dismissed = false;
+                lastSong = song(m);
+            }
             handler.postDelayed(this, 1000);
         }
     };
@@ -105,7 +110,7 @@ public class IslandService extends AccessibilityService {
         gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override public boolean onSingleTapUp(MotionEvent e) {
-                if (state == HIDDEN || state == MINI) showMusic(true);
+                if (state == HIDDEN || state == MINI) { dismissed = false; showMusic(true); }
                 else if (state == MESSAGE) open();
                 else rest();
                 return true;
@@ -117,8 +122,8 @@ public class IslandService extends AccessibilityService {
                     else if (state == HIDDEN) restore();
                     else if (state == MUSIC) skip(true);
                 } else if (vy < 0) {
-                    if (state == MINI) dismiss();
-                    else { handler.removeCallbacks(close); rest(); }
+                    handler.removeCallbacks(close);
+                    rest();
                 } else if (state == MUSIC) toggle();
                 else showMusic(true);
                 return true;
@@ -169,7 +174,7 @@ public class IslandService extends AccessibilityService {
         card.animate().alpha(0f).translationX(dp(80)).setStartDelay(0).setDuration(200).withEndAction(() -> {
             card.removeAllViews();
             card.setTranslationX(0f);
-            lp.x = 0;
+            lp.y = dp(TOP);
             lp.width = dp(TOUCH_W);
             lp.height = dp(TOUCH_H);
             if (instance != null) wm.updateViewLayout(card, lp);
@@ -186,33 +191,40 @@ public class IslandService extends AccessibilityService {
         target = m.getSessionActivity();
         Bitmap art = art(m);
         int accent = accent(art);
-        LinearLayout row = row(7, 4);
+        LinearLayout row = row(5, 3);
 
+        // Art and title sit left of the camera, moving bars sit right of it
         LinearLayout left = row(0, 0);
-        left.addView(picture(art, "\u266A", accent, 26), new LinearLayout.LayoutParams(dp(26), dp(26)));
-        TextView name = label(title(m), 12, Color.WHITE, true);
-        name.setPadding(dp(8), 0, 0, 0);
+        left.addView(picture(art, "\u266A", accent, 24), new LinearLayout.LayoutParams(dp(24), dp(24)));
+        TextView name = label(title(m), 11, Color.WHITE, true);
+        name.setPadding(dp(6), 0, 0, 0);
+        name.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+        name.setMarqueeRepeatLimit(-1);
+        name.setSelected(true);
         left.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
         row.addView(left, new LinearLayout.LayoutParams(0, -1, 1));
-
-        // Empty space around the camera
-        row.addView(new View(this), new LinearLayout.LayoutParams(dp(44), 1));
+        row.addView(new View(this), new LinearLayout.LayoutParams(dp(34), 1));
 
         LinearLayout right = row(0, 0);
-        TextView who = label(isPlaying(m) ? artist(m) : "Paused", 11, 0xFFAAAAAA, false);
-        who.setGravity(Gravity.END);
-        who.setPadding(0, 0, dp(8), 0);
-        right.addView(who, new LinearLayout.LayoutParams(0, -2, 1));
-        if (isPlaying(m)) right.addView(new Bars(this, accent), new LinearLayout.LayoutParams(dp(22), dp(18)));
-        else right.addView(label("\u23F8\uFE0E", 14, accent, true));
+        right.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        right.setPadding(0, 0, dp(7), 0);
+        if (isPlaying(m)) right.addView(new Bars(this, accent), new LinearLayout.LayoutParams(dp(20), dp(16)));
+        else right.addView(label("\u275A\u275A", 11, accent, true));
         row.addView(right, new LinearLayout.LayoutParams(0, -1, 1));
 
         // Update in place if already showing, so it does not flash
         if (state == MINI) swap(row, accent);
-        else apply(MINI, row, wide(), 36, accent);
+        else apply(MINI, row, MINI_W, MINI_H, accent);
         shownKey = key(m);
         if (isPlaying(m)) handler.removeCallbacks(close);
         else closeAfter(4000);
+    }
+
+    // Position of the expanded player: just under the status bar
+    private int belowNotch() {
+        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        int bar = id > 0 ? getResources().getDimensionPixelSize(id) : dp(36);
+        return bar + dp(4);
     }
 
     private void showMusic(boolean animate) {
@@ -227,7 +239,7 @@ public class IslandService extends AccessibilityService {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(34), dp(18), dp(8));
+        box.setPadding(dp(18), dp(14), dp(18), dp(6));
 
         LinearLayout head = row(0, 0);
         head.addView(picture(art, "♪", accent, 56), new LinearLayout.LayoutParams(dp(56), dp(56)));
@@ -255,11 +267,11 @@ public class IslandService extends AccessibilityService {
         LinearLayout controls = row(0, 0);
         controls.setGravity(Gravity.CENTER);
         controls.addView(button("⏮︎", 22, () -> skip(false)));
-        controls.addView(button(isPlaying(m) ? "⏸︎" : "▶︎", 28, this::toggle));
+        controls.addView(button(isPlaying(m) ? "\u275A\u275A" : "▶︎", 28, this::toggle));
         controls.addView(button("⏭︎", 22, () -> skip(true)));
         box.addView(controls, new LinearLayout.LayoutParams(-1, dp(46)));
 
-        if (animate || state != MUSIC) apply(MUSIC, box, wide(), 206, accent);
+        if (animate || state != MUSIC) apply(MUSIC, box, wide(), 172, accent);
         else swap(box, accent);
         shownKey = key(m);
         updateProgress();
@@ -345,7 +357,7 @@ public class IslandService extends AccessibilityService {
         content.animate().alpha(1f).setStartDelay(120).setDuration(180).start();
         if (animator != null) animator.cancel();
         final int fromW = lp.width, fromH = lp.height, toW = dp(w), toH = dp(h);
-        final int fromX = lp.x, toX = 0;
+        final int fromY = lp.y, toY = next == MUSIC ? belowNotch() : dp(TOP);
         animator = ValueAnimator.ofFloat(0f, 1f);
         animator.setDuration(380);
         animator.setInterpolator(new OvershootInterpolator(1.1f));
@@ -354,7 +366,7 @@ public class IslandService extends AccessibilityService {
             float f = (float) a.getAnimatedValue();
             lp.width = Math.max(1, Math.round(fromW + (toW - fromW) * f));
             lp.height = Math.max(1, Math.round(fromH + (toH - fromH) * f));
-            lp.x = Math.round(fromX + (toX - fromX) * f);
+            lp.y = Math.round(fromY + (toY - fromY) * f);
             wm.updateViewLayout(card, lp);
         });
         animator.start();
