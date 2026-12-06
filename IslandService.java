@@ -2,7 +2,9 @@ package com.my.island;
 
 import android.accessibilityservice.AccessibilityService;
 import android.animation.ValueAnimator;
+import android.app.Notification;
 import android.app.PendingIntent;
+import android.media.AudioManager;
 import android.content.*;
 import android.content.res.ColorStateList;
 import android.graphics.*;
@@ -29,7 +31,7 @@ public class IslandService extends AccessibilityService {
     private static final int SIDE = 10;
     // Invisible touch area on the camera while collapsed, in dp
     private static final int TOUCH_W = 100, TOUCH_H = 34;
-    private static final int HIDDEN = 0, MINI = 1, MUSIC = 2, MESSAGE = 3;
+    private static final int HIDDEN = 0, MINI = 1, MUSIC = 2, MESSAGE = 3, CALL = 4;
     private static final int GREEN = 0xFF4CD964, BLUE = 0xFF4DA3FF;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -55,12 +57,24 @@ public class IslandService extends AccessibilityService {
     private final java.util.concurrent.ExecutorService shell =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private boolean iconsHidden;
+    private String lastPackage = "";
+    // Current call
+    private boolean inCall, callHidden, ringing;
+    private int quiet;
+    private String callKey, callName = "", callInfo = "";
+    private PendingIntent callOpen, answer, decline;
+    private long answeredAt;
+    private TextView callTime;
 
     private final Runnable close = this::rest;
 
     // Keeps the small pill visible while music plays
     private final Runnable tick = new Runnable() {
         @Override public void run() {
+            if (watchCall()) {
+                handler.postDelayed(this, 1000);
+                return;
+            }
             MediaController m = media();
             if (m == null) { dismissed = false; lastSong = ""; }
             if (state == MUSIC) {
@@ -119,12 +133,11 @@ public class IslandService extends AccessibilityService {
         gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override public boolean onSingleTapUp(MotionEvent e) {
-                if (state == HIDDEN || state == MINI) { dismissed = false; showMusic(true); }
-                else if (state == MESSAGE) open();
-                else rest();
+                if (state == HIDDEN && inCall) { callHidden = false; showCall(); }
+                else if (state == HIDDEN || state == MINI) { dismissed = false; showMusic(true); }
+                else open();
                 return true;
             }
-            @Override public void onLongPress(MotionEvent e) { open(); }
             @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
                 if (Math.abs(vx) > Math.abs(vy)) {
                     if (vx > 0) dismiss();
@@ -132,9 +145,10 @@ public class IslandService extends AccessibilityService {
                     else if (state == MUSIC) skip(true);
                 } else if (vy < 0) {
                     handler.removeCallbacks(close);
+                    if (state == CALL) callHidden = true;
                     rest();
                 } else if (state == MUSIC) toggle();
-                else showMusic(true);
+                else if (!inCall) showMusic(true);
                 return true;
             }
         });
@@ -163,6 +177,11 @@ public class IslandService extends AccessibilityService {
 
     // Return to the small pill if music is playing, otherwise hide
     private void rest() {
+        if (inCall) {
+            if (callHidden) hide();
+            else showCall();
+            return;
+        }
         MediaController m = media();
         if (!dismissed && isPlaying(m)) showMini(m);
         else hide();
@@ -171,6 +190,7 @@ public class IslandService extends AccessibilityService {
     // Swipe right
     private void dismiss() {
         if (state == HIDDEN) return;
+        if (state == CALL) { callHidden = true; hide(); return; }
         if (state == MESSAGE) { handler.removeCallbacks(close); rest(); return; }
         dismissed = true;
         handler.removeCallbacks(close);
@@ -299,8 +319,9 @@ public class IslandService extends AccessibilityService {
         if (animate) closeAfter(7000);
     }
 
-    // Called by Listener for new notifications
-    void show(String text, PendingIntent intent) {
+    // Floating notification card, called by Listener
+    void show(String text, PendingIntent intent, Notification.Action[] actions) {
+        if (inCall) return;
         String[] parts = text.split("\n", 2);
         // Ignore music notifications and repeats, which caused the blinking
         MediaController m = media();
@@ -310,31 +331,172 @@ public class IslandService extends AccessibilityService {
         if (seen.size() > 100) seen.clear();
         seen.put(text, now);
         if (before != null && now - before < 60000) return;
-        message("🔔", parts[0], parts.length > 1 ? parts[1] : "", BLUE);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(12), dp(14), dp(8));
+        LinearLayout top = row(0, 0);
+        top.addView(picture(null, "\uD83D\uDD14", BLUE, 44), new LinearLayout.LayoutParams(dp(44), dp(44)));
+        LinearLayout words = column();
+        words.addView(label(parts[0], 14, Color.WHITE, true));
+        TextView body = label(parts.length > 1 ? parts[1] : "", 12, 0xFFBBBBBB, false);
+        body.setSingleLine(false);
+        body.setMaxLines(2);
+        words.addView(body);
+        top.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        box.addView(top, new LinearLayout.LayoutParams(-1, dp(56)));
+
+        // Buttons from the notification (ones that need typing are skipped)
+        LinearLayout buttons = row(0, 0);
+        int count = 0;
+        if (actions != null) {
+            for (Notification.Action action : actions) {
+                if (count == 2 || action.actionIntent == null || action.getRemoteInputs() != null) continue;
+                PendingIntent run = action.actionIntent;
+                buttons.addView(chip(String.valueOf(action.title), 0xFF2A2A2E, () -> { send(run); rest(); }),
+                        new LinearLayout.LayoutParams(0, dp(34), 1));
+                count++;
+            }
+        }
+        if (count > 0) box.addView(buttons);
         target = intent;
+        apply(MESSAGE, box, wide(), count > 0 ? 116 : 80, BLUE);
+        shownKey = "";
+        closeAfter(5000);
     }
 
-    private void message(String icon, String head, String body, int accent) {
-        LinearLayout row = row(14, 10);
-        row.setPadding(dp(14), dp(32), dp(14), dp(10));
-        row.addView(picture(null, icon, accent, 44), new LinearLayout.LayoutParams(dp(44), dp(44)));
+    // ---------- calls ----------
+
+    private int audioMode() { return ((AudioManager) getSystemService(AUDIO_SERVICE)).getMode(); }
+
+    // Called by Listener when a call notification appears or changes
+    void call(String key, String name, String info, Notification.Action[] actions, PendingIntent intent) {
+        PendingIntent yes = null, no = null;
+        if (actions != null) {
+            for (Notification.Action action : actions) {
+                String t = String.valueOf(action.title).toLowerCase(java.util.Locale.US);
+                if (t.contains("answer") || t.contains("accept")) yes = action.actionIntent;
+                else if (t.contains("decline") || t.contains("reject") || t.contains("hang")
+                        || t.contains("end")) no = action.actionIntent;
+            }
+        }
+        boolean fresh = !inCall;
+        boolean now = isRinging(yes);
+        boolean changed = fresh || !name.equals(callName) || now != ringing;
+        if (fresh) { callHidden = false; answeredAt = 0; quiet = 0; }
+        inCall = true;
+        ringing = now;
+        callKey = key;
+        callName = name;
+        callInfo = info;
+        answer = yes;
+        decline = no;
+        callOpen = intent;
+        if (changed && !callHidden) showCall();
+    }
+
+    void callRemoved(String key) {
+        if (inCall && key.equals(callKey) && audioMode() == AudioManager.MODE_NORMAL) endCall();
+    }
+
+    private boolean isRinging(PendingIntent yes) {
+        int mode = audioMode();
+        if (mode == AudioManager.MODE_RINGTONE) return true;
+        return mode == AudioManager.MODE_NORMAL && yes != null;
+    }
+
+    // Checked every second. Returns true while a call is going on.
+    private boolean watchCall() {
+        int mode = audioMode();
+        if (!inCall) {
+            if (mode != AudioManager.MODE_RINGTONE) return false;
+            call("", "Incoming call", "", null, null);
+            return true;
+        }
+        quiet = mode == AudioManager.MODE_NORMAL ? quiet + 1 : 0;
+        if (quiet >= (ringing ? 5 : 3)) { endCall(); return false; }
+        boolean now = isRinging(answer);
+        if (now != ringing) {
+            ringing = now;
+            if (!callHidden) showCall();
+        } else if (state == CALL && !ringing && callTime != null) {
+            callTime.setText(clock(SystemClock.elapsedRealtime() - answeredAt));
+        }
+        return true;
+    }
+
+    private void endCall() {
+        inCall = false;
+        callName = "";
+        answer = decline = callOpen = null;
+        handler.removeCallbacks(close);
+        if (state == CALL) rest();
+    }
+
+    private void showCall() {
+        handler.removeCallbacks(close);
+        if (!ringing && answeredAt == 0) answeredAt = SystemClock.elapsedRealtime();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(12), dp(16), dp(10));
+        LinearLayout top = row(0, 0);
+        top.addView(picture(null, "\uD83D\uDCDE", GREEN, 44), new LinearLayout.LayoutParams(dp(44), dp(44)));
         LinearLayout words = column();
-        words.addView(label(head, 14, Color.WHITE, true));
-        TextView t = label(body, 12, 0xFFBBBBBB, false);
-        t.setSingleLine(false);
-        t.setMaxLines(2);
-        words.addView(t);
-        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
-        apply(MESSAGE, row, wide(), 108, accent);
+        words.addView(label(callName, 15, Color.WHITE, true));
+        callTime = label(ringing ? (callInfo.isEmpty() ? "Ringing" : callInfo)
+                : clock(SystemClock.elapsedRealtime() - answeredAt), 12, 0xFFAAAAAA, false);
+        words.addView(callTime);
+        top.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
+        box.addView(top, new LinearLayout.LayoutParams(-1, dp(52)));
+
+        LinearLayout buttons = row(0, 0);
+        buttons.addView(chip(ringing ? "Decline" : "End call", 0xFFE5392F, () -> {
+            if (decline != null) send(decline);
+            else shell.execute(() -> su("input keyevent 6"));
+        }), new LinearLayout.LayoutParams(0, dp(40), 1));
+        if (ringing) {
+            buttons.addView(chip("Answer", 0xFF1FA64A, () -> {
+                if (answer != null) send(answer);
+                else shell.execute(() -> su("input keyevent 5"));
+            }), new LinearLayout.LayoutParams(0, dp(40), 1));
+        }
+        box.addView(buttons);
+        target = callOpen;
+        apply(CALL, box, wide(), 120, GREEN);
         shownKey = "";
-        closeAfter(4500);
+    }
+
+    private View chip(String text, int color, Runnable action) {
+        TextView t = label(text, 13, Color.WHITE, true);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(6), 0, dp(6), 0);
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(18));
+        android.graphics.drawable.InsetDrawable spaced =
+                new android.graphics.drawable.InsetDrawable(shape, dp(4), 0, dp(4), 0);
+        t.setBackground(spaced);
+        t.setOnClickListener(v -> { flash(v); action.run(); });
+        return t;
+    }
+
+    private void flash(View v) {
+        v.setAlpha(0.3f);
+        v.animate().alpha(1f).setDuration(250).start();
+    }
+
+    private boolean send(PendingIntent intent) {
+        if (intent == null) return false;
+        try { intent.send(); return true; }
+        catch (PendingIntent.CanceledException e) { return false; }
     }
 
     private void showCharging(int level) {
+        if (inCall) return;
         int accent = level <= 20 ? 0xFFFF9F0A : GREEN;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(34), dp(20), dp(12));
+        box.setPadding(dp(20), dp(12), dp(20), dp(12));
         LinearLayout head = row(0, 0);
         head.addView(label("⚡ Charging", 15, Color.WHITE, true), new LinearLayout.LayoutParams(0, -2, 1));
         head.addView(label(level + "%", 22, accent, true));
@@ -344,7 +506,7 @@ public class IslandService extends AccessibilityService {
         p.setProgressTintList(ColorStateList.valueOf(accent));
         box.addView(p, new LinearLayout.LayoutParams(-1, dp(10)));
         target = null;
-        apply(MESSAGE, box, wide(), 98, accent);
+        apply(MESSAGE, box, wide(), 76, accent);
         ValueAnimator a = ValueAnimator.ofInt(0, level);
         a.setDuration(900);
         a.addUpdateListener(v -> p.setProgress((int) v.getAnimatedValue()));
@@ -370,8 +532,8 @@ public class IslandService extends AccessibilityService {
     private void apply(int next, View content, int w, int h, int accent) {
         state = next;
         // The open player sits below the status bar, so the icons can stay
-        if (next == MUSIC) restoreIcons();
-        else hideIcons();
+        if (next == MINI) hideIcons();
+        else restoreIcons();
         card.animate().cancel();
         card.setAlpha(1f);
         card.setTranslationX(0f);
@@ -381,7 +543,7 @@ public class IslandService extends AccessibilityService {
         content.animate().alpha(1f).setStartDelay(120).setDuration(180).start();
         if (animator != null) animator.cancel();
         final int fromW = lp.width, fromH = lp.height, toW = dp(w), toH = dp(h);
-        final int fromY = lp.y, toY = next == MUSIC ? belowNotch() : dp(TOP);
+        final int fromY = lp.y, toY = next == MINI ? dp(TOP) : belowNotch();
         animator = ValueAnimator.ofFloat(0f, 1f);
         animator.setDuration(380);
         animator.setInterpolator(new OvershootInterpolator(1.1f));
@@ -445,7 +607,7 @@ public class IslandService extends AccessibilityService {
         TextView t = label(s, size, Color.WHITE, false);
         t.setGravity(Gravity.CENTER);
         t.setLayoutParams(new LinearLayout.LayoutParams(dp(84), -1));
-        t.setOnClickListener(v -> action.run());
+        t.setOnClickListener(v -> { flash(v); action.run(); });
         return t;
     }
 
@@ -471,7 +633,11 @@ public class IslandService extends AccessibilityService {
         try {
             MediaSessionManager s = (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
             List<MediaController> l = s.getActiveSessions(new ComponentName(this, Listener.class));
-            for (MediaController m : l) if (isPlaying(m)) return m;
+            for (MediaController m : l) {
+                if (isPlaying(m)) { lastPackage = m.getPackageName(); return m; }
+            }
+            // Paused: stay with the app that was playing last
+            for (MediaController m : l) if (m.getPackageName().equals(lastPackage)) return m;
             return l.isEmpty() ? null : l.get(0);
         } catch (SecurityException e) { return null; }
     }
@@ -528,25 +694,45 @@ public class IslandService extends AccessibilityService {
     }
 
     private void skip(boolean forward) {
-        MediaController m = media();
-        if (m == null) return;
-        if (forward) m.getTransportControls().skipToNext();
-        else m.getTransportControls().skipToPrevious();
-        if (state == MUSIC) closeAfter(7000);
+        mediaKey(forward ? KeyEvent.KEYCODE_MEDIA_NEXT : KeyEvent.KEYCODE_MEDIA_PREVIOUS);
     }
 
     private void toggle() {
+        mediaKey(isPlaying(media()) ? KeyEvent.KEYCODE_MEDIA_PAUSE : KeyEvent.KEYCODE_MEDIA_PLAY);
+    }
+
+    // Sends the same button press a headset would
+    private void mediaKey(int code) {
         MediaController m = media();
-        if (m == null) return;
-        if (isPlaying(m)) m.getTransportControls().pause();
-        else m.getTransportControls().play();
+        KeyEvent down = new KeyEvent(KeyEvent.ACTION_DOWN, code);
+        KeyEvent up = new KeyEvent(KeyEvent.ACTION_UP, code);
+        if (m != null && m.dispatchMediaButtonEvent(down)) {
+            m.dispatchMediaButtonEvent(up);
+        } else {
+            AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+            audio.dispatchMediaKeyEvent(down);
+            audio.dispatchMediaKeyEvent(up);
+        }
         if (state == MUSIC) closeAfter(7000);
     }
 
     private void open() {
-        if (target == null) return;
-        try { target.send(); } catch (PendingIntent.CanceledException ignored) { }
+        PendingIntent intent = target;
+        if (state == MUSIC) {
+            MediaController m = media();
+            if (m != null) {
+                String app = m.getPackageName();
+                shell.execute(() -> {
+                    String done = su("am start -n \"$(cmd package resolve-activity --brief"
+                            + " -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+                            + app + " | tail -n 1)\"");
+                    if (done == null || done.contains("Error")) handler.post(() -> send(intent));
+                });
+                dismissed = false;
+            }
+        } else if (!send(intent)) return;
         handler.removeCallbacks(close);
+        if (state == CALL) callHidden = true;
         rest();
     }
 
