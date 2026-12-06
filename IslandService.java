@@ -48,6 +48,13 @@ public class IslandService extends AccessibilityService {
     private boolean dismissed; // true after swiping the pill away
     private final java.util.HashMap<String, Long> seen = new java.util.HashMap<>();
 
+    // Root: status bar icons hidden while the island is visible. Edit this list to taste.
+    private static final String HIDE_ICONS =
+            "bluetooth,volume,mute,zen,alarm_clock,headset,vpn,hotspot,nfc,location,volte,vowifi,hd,network_speed";
+    private final java.util.concurrent.ExecutorService shell =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean iconsHidden;
+
     private final Runnable close = this::rest;
 
     // Keeps the small pill visible while music plays
@@ -100,7 +107,8 @@ public class IslandService extends AccessibilityService {
         lp = new WindowManager.LayoutParams(dp(TOUCH_W), dp(TOUCH_H),
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                        | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         lp.setFitInsetsTypes(0);
@@ -129,11 +137,22 @@ public class IslandService extends AccessibilityService {
                 return true;
             }
         });
-        card.setOnTouchListener((v, e) -> gestures.onTouchEvent(e));
+        card.setOnTouchListener((v, e) -> {
+            // Touching anywhere outside the open player closes it
+            if (e.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                if (state == MUSIC) {
+                    handler.removeCallbacks(close);
+                    rest();
+                }
+                return true;
+            }
+            return gestures.onTouchEvent(e);
+        });
 
         wm.addView(card, lp);
         registerReceiver(power, new IntentFilter(Intent.ACTION_POWER_CONNECTED));
         instance = this;
+        restoreIcons(); // in case the app was killed while icons were hidden
         state = HIDDEN;
         card.setAlpha(0f);
         handler.post(tick);
@@ -168,6 +187,7 @@ public class IslandService extends AccessibilityService {
     private void hide() {
         if (state == HIDDEN) return;
         state = HIDDEN;
+        restoreIcons();
         shownKey = "";
         if (animator != null) animator.cancel();
         card.animate().cancel();
@@ -348,6 +368,7 @@ public class IslandService extends AccessibilityService {
 
     private void apply(int next, View content, int w, int h, int accent) {
         state = next;
+        hideIcons();
         card.animate().cancel();
         card.setAlpha(1f);
         card.setTranslationX(0f);
@@ -530,11 +551,64 @@ public class IslandService extends AccessibilityService {
     @Override public void onInterrupt() { }
     @Override public boolean onUnbind(Intent i) {
         instance = null;
+        restoreIcons();
         handler.removeCallbacksAndMessages(null);
         if (animator != null) animator.cancel();
         unregisterReceiver(power);
         wm.removeView(card);
         return false;
+    }
+
+    // ---------- root ----------
+
+    private void hideIcons() {
+        if (iconsHidden) return;
+        iconsHidden = true;
+        shell.execute(() -> {
+            SharedPreferences saved = getSharedPreferences("icons", MODE_PRIVATE);
+            // Remember the original values once, so they can be put back exactly
+            if (!saved.contains("list")) {
+                String list = su("settings get secure icon_blacklist");
+                String speed = su("settings get system status_bar_show_network_speed");
+                if (list == null || speed == null) return; // no root access: change nothing
+                saved.edit().putString("list", list).putString("speed", speed).commit();
+            }
+            String old = saved.getString("list", "null");
+            String all = old.equals("null") || old.isEmpty() ? HIDE_ICONS : old + "," + HIDE_ICONS;
+            su("settings put secure icon_blacklist '" + all + "'");
+            if (saved.getString("speed", "null").equals("1"))
+                su("settings put system status_bar_show_network_speed 0");
+        });
+    }
+
+    private void restoreIcons() {
+        iconsHidden = false;
+        shell.execute(() -> {
+            SharedPreferences saved = getSharedPreferences("icons", MODE_PRIVATE);
+            if (!saved.contains("list")) return;
+            String list = saved.getString("list", "null");
+            String done = su(list.equals("null")
+                    ? "settings delete secure icon_blacklist"
+                    : "settings put secure icon_blacklist '" + list + "'");
+            if (saved.getString("speed", "null").equals("1"))
+                su("settings put system status_bar_show_network_speed 1");
+            if (done != null) saved.edit().clear().commit();
+        });
+    }
+
+    // Runs one command as root. Returns its output, or null if it failed.
+    private String su(String command) {
+        try {
+            java.lang.Process p = new ProcessBuilder("su", "-c", command).redirectErrorStream(true).start();
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(p.getInputStream()));
+            StringBuilder out = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) out.append(line);
+            return p.waitFor() == 0 ? out.toString().trim() : null;
+        } catch (java.io.IOException | InterruptedException e) {
+            return null;
+        }
     }
 
     // Moving equalizer bars
