@@ -45,6 +45,8 @@ public class IslandService extends AccessibilityService {
 
     // Gone: no size and no touch area, so games and apps underneath get every touch
     private void gone(boolean g) {
+        if (g && lp.width == 1 && (lp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+                && card.getVisibility() == View.GONE) return;
         if (g) {
             lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             lp.width = 1;
@@ -55,6 +57,111 @@ public class IslandService extends AccessibilityService {
             card.setVisibility(View.VISIBLE);
         }
         try { wm.updateViewLayout(card, lp); } catch (RuntimeException ignored) { }
+    }
+
+    // Hidden but swipeable: an invisible strip on the camera brings the island back.
+    // Not used in landscape, where the island is fully gone.
+    private void idle() {
+        int mode = pref("edge", 2);
+        if (suppressed()) { stopWatch(); gone(true); return; }
+        if (mode == 1 || (mode == 2 && useStrip)) {
+            stopWatch();
+            lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            lp.width = dp(100);
+            lp.height = dp(34);
+            card.setAlpha(0f);
+            card.setVisibility(View.VISIBLE);
+            try { wm.updateViewLayout(card, lp); } catch (RuntimeException ignored) { }
+        } else {
+            gone(true);
+            if (mode == 2 && (dismissed || callHidden)) startWatch(); else stopWatch();
+        }
+    }
+
+    // ---------- root touch watcher: no overlay, so every touch reaches the app below ----------
+
+    private volatile boolean watching, useStrip;
+    private volatile java.lang.Process watcher;
+
+    private void startWatch() {
+        if (watching) return;
+        watching = true;
+        new Thread(() -> {
+            try {
+                // Find the touchscreen and its size
+                String dev = null;
+                int maxX = 0, maxY = 0;
+                String cur = null;
+                int bx = 0, by = 0;
+                java.lang.Process info = new ProcessBuilder("su", "-c", "getevent -p")
+                        .redirectErrorStream(true).start();
+                java.io.BufferedReader ir = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(info.getInputStream()));
+                String line;
+                java.util.regex.Pattern max = java.util.regex.Pattern.compile("max (\\d+)");
+                while ((line = ir.readLine()) != null) {
+                    String t = line.trim();
+                    if (t.startsWith("add device")) {
+                        if (cur != null && bx > maxX && by > 0) { dev = cur; maxX = bx; maxY = by; }
+                        cur = t.substring(t.indexOf("/dev"));
+                        bx = 0; by = 0;
+                    } else if (t.startsWith("0035") || t.startsWith("0036")) {
+                        java.util.regex.Matcher m = max.matcher(t);
+                        if (m.find()) { if (t.startsWith("0035")) bx = Integer.parseInt(m.group(1)); else by = Integer.parseInt(m.group(1)); }
+                    }
+                }
+                if (cur != null && bx > maxX && by > 0) { dev = cur; maxX = bx; maxY = by; }
+                info.waitFor();
+                if (dev == null || maxX == 0) throw new java.io.IOException("no touchscreen");
+
+                watcher = new ProcessBuilder("su", "-c", "exec getevent -l " + dev)
+                        .redirectErrorStream(true).start();
+                java.io.BufferedReader r = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(watcher.getInputStream()));
+                android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                int cx = 0, cy = 0, sx = 0, sy = 0;
+                boolean down = false, fresh = false;
+                while (watching && (line = r.readLine()) != null) {
+                    String[] w = line.trim().split("\\s+");
+                    int k = 0;
+                    while (k < w.length && !w[k].startsWith("EV_")) k++;
+                    if (k + 2 >= w.length) continue;
+                    String code = w[k + 1], val = w[k + 2];
+                    if (code.equals("ABS_MT_POSITION_X")) cx = Integer.parseInt(val, 16);
+                    else if (code.equals("ABS_MT_POSITION_Y")) cy = Integer.parseInt(val, 16);
+                    else if (code.equals("BTN_TOUCH")) {
+                        boolean on = val.equals("DOWN") || val.equals("00000001");
+                        if (on) { down = true; fresh = true; }
+                        else if (down) {
+                            down = false;
+                            float dx = (cx - sx) * (float) dm.widthPixels / maxX;
+                            float dy = (cy - sy) * (float) dm.heightPixels / maxY;
+                            float px = sx * (float) dm.widthPixels / maxX;
+                            float py = sy * (float) dm.heightPixels / maxY;
+                            boolean camera = py < dp(top() + 60)
+                                    && Math.abs(px - dm.widthPixels / 2f) < dp(140);
+                            if (camera && Math.abs(dx) > dp(70) && Math.abs(dx) > Math.abs(dy))
+                                handler.post(this::restore);
+                        }
+                    } else if (code.equals("SYN_REPORT") && down && fresh) {
+                        sx = cx; sy = cy; fresh = false;
+                    }
+                }
+            } catch (Exception e) {
+                // No root or no touchscreen found: fall back to the touch strip
+                if (watching) handler.post(() -> { useStrip = true; idle(); });
+            } finally {
+                watching = false;
+                java.lang.Process p = watcher;
+                if (p != null) p.destroy();
+            }
+        }).start();
+    }
+
+    private void stopWatch() {
+        watching = false;
+        java.lang.Process p = watcher;
+        if (p != null) p.destroy();
     }
 
     // Called from the app's "Show island" button
@@ -101,9 +208,12 @@ public class IslandService extends AccessibilityService {
         @Override public void run() {
             if (suppressed()) {
                 if (state != HIDDEN) hide();
+                else gone(true);
+                stopWatch();
                 handler.postDelayed(this, 1000);
                 return;
             }
+            if (state == HIDDEN && !watching) idle();
             if (watchCall()) {
                 if (inCall && state == HIDDEN && !callHidden) showCall();
                 handler.postDelayed(this, 1000);
@@ -176,7 +286,8 @@ public class IslandService extends AccessibilityService {
             }
             @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
                 if (Math.abs(vx) > Math.abs(vy)) {
-                    if (state == MUSIC && vx < 0) skip(true);
+                    if (state == HIDDEN) restore();
+                    else if (state == MUSIC && vx < 0) skip(true);
                     else { slide = vx > 0 ? 1 : -1; dismiss(); }
                 } else if (vy < 0) {
                     handler.removeCallbacks(close);
@@ -205,7 +316,7 @@ public class IslandService extends AccessibilityService {
         restoreIcons(); // in case the app was killed while icons were hidden
         state = HIDDEN;
         card.setAlpha(0f);
-        gone(true);
+        idle();
         handler.post(tick);
     }
 
@@ -236,6 +347,7 @@ public class IslandService extends AccessibilityService {
 
     // Swipe left on the camera
     private void restore() {
+        stopWatch();
         dismissed = false;
         callHidden = false;
         if (inCall) { showCall(); return; }
@@ -255,7 +367,7 @@ public class IslandService extends AccessibilityService {
             card.removeAllViews();
             card.setTranslationX(0f);
             lp.y = dp(top());
-            gone(true);
+            idle();
         }).start();
     }
 
@@ -649,6 +761,7 @@ public class IslandService extends AccessibilityService {
 
     private void apply(int next, View content, int w, int h, int accent) {
         if (suppressed()) { hide(); return; }
+        stopWatch();
         gone(false);
         state = next;
         // The open player sits below the status bar, so the icons can stay
@@ -860,6 +973,7 @@ public class IslandService extends AccessibilityService {
     @Override public void onInterrupt() { }
     @Override public boolean onUnbind(Intent i) {
         instance = null;
+        stopWatch();
         restoreIcons();
         handler.removeCallbacksAndMessages(null);
         if (animator != null) animator.cancel();

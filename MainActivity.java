@@ -40,9 +40,24 @@ public class MainActivity extends Activity {
         land.setOnCheckedChangeListener((v, on) -> prefs.edit().putInt("land", on ? 1 : 0).apply());
         l.addView(land);
 
+        title(l, "Bringing the island back after swiping it away");
+        RadioGroup g = new RadioGroup(this);
+        String[] names = {"Only the Show island button, a new song or a call",
+                "Touch strip on the camera (blocks touches there)",
+                "Root swipe detection: touches pass through (recommended)"};
+        for (int i = 0; i < 3; i++) {
+            RadioButton rb = new RadioButton(this);
+            rb.setText(names[i]);
+            rb.setId(100 + i);
+            g.addView(rb);
+        }
+        g.check(100 + prefs.getInt("edge", 2));
+        g.setOnCheckedChangeListener((v, id) -> prefs.edit().putInt("edge", id - 100).apply());
+        l.addView(g);
+
         TextView note = new TextView(this);
-        note.setText("When hidden, the island is fully removed, so it cannot block touches. "
-                + "It returns on a new song, when music resumes, on a call, or from the Show island button.");
+        note.setText("In landscape the island is fully removed. With root swipe detection, no overlay exists while hidden; swipe sideways over the camera to bring it back. "
+                + "It also returns on a new song, when music resumes, on a call, or from the Show island button.");
         note.setPadding(0, 24, 0, 0);
         l.addView(note);
         setContentView(sv);
