@@ -32,7 +32,7 @@ public class IslandService extends AccessibilityService {
     // Invisible touch area on the camera while collapsed, in dp
     private static final int TOUCH_W = 100, TOUCH_H = 34;
     private static final int HIDDEN = 0, MINI = 1, MUSIC = 2, MESSAGE = 3, CALL = 4;
-    private static final int GREEN = 0xFF4CD964, BLUE = 0xFF4DA3FF;
+    private static final int GREEN = 0xFF4CD964, BLUE = 0xFF4DA3FF, GREY = 0xFF2A2A2E;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private WindowManager wm;
@@ -59,7 +59,7 @@ public class IslandService extends AccessibilityService {
     private boolean iconsHidden;
     private String lastPackage = "";
     // Current call
-    private boolean inCall, callHidden, ringing;
+    private boolean inCall, callHidden, ringing, callExpanded, changedAudio;
     private int quiet;
     private String callKey, callName = "", callInfo = "";
     private PendingIntent callOpen, answer, decline;
@@ -135,6 +135,7 @@ public class IslandService extends AccessibilityService {
             @Override public boolean onSingleTapUp(MotionEvent e) {
                 if (state == HIDDEN && inCall) { callHidden = false; showCall(); }
                 else if (state == HIDDEN || state == MINI) { dismissed = false; showMusic(true); }
+                else if (state == CALL && !ringing && !callExpanded) { callExpanded = true; showCall(); }
                 else open();
                 return true;
             }
@@ -145,7 +146,7 @@ public class IslandService extends AccessibilityService {
                     else if (state == MUSIC) skip(true);
                 } else if (vy < 0) {
                     handler.removeCallbacks(close);
-                    if (state == CALL) callHidden = true;
+                    if (state == CALL && (ringing || !callExpanded)) callHidden = true;
                     rest();
                 } else if (state == MUSIC) toggle();
                 else if (!inCall) showMusic(true);
@@ -155,7 +156,7 @@ public class IslandService extends AccessibilityService {
         card.setOnTouchListener((v, e) -> {
             // Touching anywhere outside the open player closes it
             if (e.getAction() == MotionEvent.ACTION_OUTSIDE) {
-                if (state == MUSIC) {
+                if (state == MUSIC || (state == CALL && callExpanded && !ringing)) {
                     handler.removeCallbacks(close);
                     rest();
                 }
@@ -178,6 +179,7 @@ public class IslandService extends AccessibilityService {
     // Return to the small pill if music is playing, otherwise hide
     private void rest() {
         if (inCall) {
+            callExpanded = false;
             if (callHidden) hide();
             else showCall();
             return;
@@ -383,7 +385,7 @@ public class IslandService extends AccessibilityService {
         boolean fresh = !inCall;
         boolean now = isRinging(yes);
         boolean changed = fresh || !name.equals(callName) || now != ringing;
-        if (fresh) { callHidden = false; answeredAt = 0; quiet = 0; }
+        if (fresh) { callExpanded = false; callHidden = false; answeredAt = 0; quiet = 0; }
         inCall = true;
         ringing = now;
         callKey = key;
@@ -427,15 +429,49 @@ public class IslandService extends AccessibilityService {
 
     private void endCall() {
         inCall = false;
+        callExpanded = false;
+        if (changedAudio) {
+            audio().setMicrophoneMute(false);
+            audio().setSpeakerphoneOn(false);
+            changedAudio = false;
+        }
         callName = "";
         answer = decline = callOpen = null;
         handler.removeCallbacks(close);
         if (state == CALL) rest();
     }
 
+    private boolean callPill() { return !ringing && !callExpanded; }
+
     private void showCall() {
         handler.removeCallbacks(close);
         if (!ringing && answeredAt == 0) answeredAt = SystemClock.elapsedRealtime();
+        String status = ringing ? (callInfo.isEmpty() ? "Ringing" : callInfo)
+                : clock(SystemClock.elapsedRealtime() - answeredAt);
+        target = callOpen;
+        shownKey = "";
+
+        if (callPill()) {
+            // Small pill on the camera: caller on the left, timer on the right
+            LinearLayout row = row(5, 3);
+            LinearLayout left = row(0, 0);
+            left.addView(picture(null, "\uD83D\uDCDE", GREEN, 24), new LinearLayout.LayoutParams(dp(24), dp(24)));
+            TextView name = label(callName, 11, Color.WHITE, true);
+            name.setPadding(dp(6), 0, 0, 0);
+            name.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+            name.setMarqueeRepeatLimit(-1);
+            name.setSelected(true);
+            left.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(left, new LinearLayout.LayoutParams(0, -1, 1));
+            row.addView(new View(this), new LinearLayout.LayoutParams(dp(34), 1));
+            callTime = label(status, 12, GREEN, true);
+            callTime.setGravity(Gravity.END);
+            callTime.setPadding(0, 0, dp(8), 0);
+            row.addView(callTime, new LinearLayout.LayoutParams(0, -2, 1));
+            apply(CALL, row, MINI_W, MINI_H, GREEN);
+            return;
+        }
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(12), dp(16), dp(10));
@@ -443,27 +479,74 @@ public class IslandService extends AccessibilityService {
         top.addView(picture(null, "\uD83D\uDCDE", GREEN, 44), new LinearLayout.LayoutParams(dp(44), dp(44)));
         LinearLayout words = column();
         words.addView(label(callName, 15, Color.WHITE, true));
-        callTime = label(ringing ? (callInfo.isEmpty() ? "Ringing" : callInfo)
-                : clock(SystemClock.elapsedRealtime() - answeredAt), 12, 0xFFAAAAAA, false);
+        callTime = label(status, 12, 0xFFAAAAAA, false);
         words.addView(callTime);
         top.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
         box.addView(top, new LinearLayout.LayoutParams(-1, dp(52)));
 
+        if (!ringing) {
+            LinearLayout tools = row(0, 0);
+            addChip(tools, toggleChip("Mute", audio().isMicrophoneMute(), () -> {
+                audio().setMicrophoneMute(!audio().isMicrophoneMute());
+                changedAudio = true;
+                return audio().isMicrophoneMute();
+            }));
+            addChip(tools, toggleChip("Speaker", audio().isSpeakerphoneOn(), () -> {
+                audio().setSpeakerphoneOn(!audio().isSpeakerphoneOn());
+                changedAudio = true;
+                return audio().isSpeakerphoneOn();
+            }));
+            addChip(tools, chip("Vol \u2212", GREY, () -> volume(AudioManager.ADJUST_LOWER)));
+            addChip(tools, chip("Vol +", GREY, () -> volume(AudioManager.ADJUST_RAISE)));
+            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(-1, dp(40));
+            tp.topMargin = dp(4);
+            box.addView(tools, tp);
+        }
+
         LinearLayout buttons = row(0, 0);
-        buttons.addView(chip(ringing ? "Decline" : "End call", 0xFFE5392F, () -> {
+        if (!ringing) addChip(buttons, chip("Call screen", GREY, this::open));
+        addChip(buttons, chip(ringing ? "Decline" : "End call", 0xFFE5392F, () -> {
             if (decline != null) send(decline);
             else shell.execute(() -> su("input keyevent 6"));
-        }), new LinearLayout.LayoutParams(0, dp(40), 1));
+        }));
         if (ringing) {
-            buttons.addView(chip("Answer", 0xFF1FA64A, () -> {
+            addChip(buttons, chip("Answer", 0xFF1FA64A, () -> {
                 if (answer != null) send(answer);
                 else shell.execute(() -> su("input keyevent 5"));
-            }), new LinearLayout.LayoutParams(0, dp(40), 1));
+            }));
         }
-        box.addView(buttons);
-        target = callOpen;
-        apply(CALL, box, wide(), 120, GREEN);
-        shownKey = "";
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, dp(40));
+        bp.topMargin = dp(8);
+        box.addView(buttons, bp);
+        apply(CALL, box, wide(), ringing ? 126 : 172, GREEN);
+        if (!ringing) closeAfter(10000);
+    }
+
+    private AudioManager audio() { return (AudioManager) getSystemService(AUDIO_SERVICE); }
+
+    private void volume(int direction) {
+        audio().adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, direction, 0);
+        closeAfter(10000);
+    }
+
+    private void addChip(LinearLayout row, View chip) {
+        row.addView(chip, new LinearLayout.LayoutParams(0, -1, 1));
+    }
+
+    // A button that turns blue while its feature is on
+    private View toggleChip(String text, boolean on, java.util.function.BooleanSupplier action) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(on ? BLUE : GREY);
+        shape.setCornerRadius(dp(18));
+        TextView t = label(text, 12, Color.WHITE, true);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(new android.graphics.drawable.InsetDrawable(shape, dp(3), 0, dp(3), 0));
+        t.setOnClickListener(v -> {
+            flash(v);
+            shape.setColor(action.getAsBoolean() ? BLUE : GREY);
+            closeAfter(10000);
+        });
+        return t;
     }
 
     private View chip(String text, int color, Runnable action) {
@@ -532,7 +615,8 @@ public class IslandService extends AccessibilityService {
     private void apply(int next, View content, int w, int h, int accent) {
         state = next;
         // The open player sits below the status bar, so the icons can stay
-        if (next == MINI) hideIcons();
+        boolean pill = next == MINI || (next == CALL && callPill());
+        if (pill) hideIcons();
         else restoreIcons();
         card.animate().cancel();
         card.setAlpha(1f);
@@ -543,7 +627,7 @@ public class IslandService extends AccessibilityService {
         content.animate().alpha(1f).setStartDelay(120).setDuration(180).start();
         if (animator != null) animator.cancel();
         final int fromW = lp.width, fromH = lp.height, toW = dp(w), toH = dp(h);
-        final int fromY = lp.y, toY = next == MINI ? dp(TOP) : belowNotch();
+        final int fromY = lp.y, toY = pill ? dp(TOP) : belowNotch();
         animator = ValueAnimator.ofFloat(0f, 1f);
         animator.setDuration(380);
         animator.setInterpolator(new OvershootInterpolator(1.1f));
@@ -732,7 +816,6 @@ public class IslandService extends AccessibilityService {
             }
         } else if (!send(intent)) return;
         handler.removeCallbacks(close);
-        if (state == CALL) callHidden = true;
         rest();
     }
 
