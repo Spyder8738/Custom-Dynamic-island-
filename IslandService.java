@@ -23,6 +23,10 @@ public class IslandService extends AccessibilityService {
 
     // Distance from the top of the screen, in dp. Change to fit the camera.
     private static final int TOP = 5;
+    // Space left on each side of the screen, in dp. Increase to make the island narrower.
+    private static final int SIDE = 10;
+    // Invisible touch area on the camera while collapsed, in dp
+    private static final int TOUCH_W = 100, TOUCH_H = 34;
     private static final int HIDDEN = 0, MINI = 1, MUSIC = 2, MESSAGE = 3;
     private static final int GREEN = 0xFF4CD964, BLUE = 0xFF4DA3FF;
 
@@ -39,25 +43,33 @@ public class IslandService extends AccessibilityService {
     private int state = -1;
     private String shownKey = "";
     private String lastSong = "";
+    private boolean dismissed; // true after swiping the pill away
     private final java.util.HashMap<String, Long> seen = new java.util.HashMap<>();
 
     private final Runnable close = this::rest;
 
-    // Watches for music changes. The pill appears only when something changes.
+    // Keeps the small pill visible while music plays
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             MediaController m = media();
-            if (isSettled(m)) {
-                if (state == MUSIC) {
+            if (m == null) { dismissed = false; lastSong = ""; }
+            if (state == MUSIC) {
+                if (isSettled(m)) {
                     if (!key(m).equals(shownKey)) showMusic(false);
                     else updateProgress();
-                    lastSong = song(m);
-                } else if (state != MESSAGE && !song(m).equals(lastSong)) {
-                    boolean first = lastSong.isEmpty();
-                    lastSong = song(m);
-                    if (!first || isPlaying(m)) showMini(m);
+                }
+            } else if (state != MESSAGE) {
+                if (isPlaying(m)) {
+                    if (!dismissed && !(state == MINI && key(m).equals(shownKey))) showMini(m);
+                } else if (isSettled(m)) {
+                    if (!dismissed && !lastSong.isEmpty() && !song(m).equals(lastSong)) showMini(m);
+                } else if (state == MINI && (m == null || m.getPlaybackState() == null
+                        || m.getPlaybackState().getState() == PlaybackState.STATE_STOPPED
+                        || m.getPlaybackState().getState() == PlaybackState.STATE_NONE)) {
+                    hide();
                 }
             }
+            if (isSettled(m)) lastSong = song(m);
             handler.postDelayed(this, 1000);
         }
     };
@@ -80,7 +92,7 @@ public class IslandService extends AccessibilityService {
         card.setBackground(bg);
         card.setClipToOutline(true);
 
-        lp = new WindowManager.LayoutParams(dp(44), dp(30),
+        lp = new WindowManager.LayoutParams(dp(TOUCH_W), dp(TOUCH_H),
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -100,9 +112,14 @@ public class IslandService extends AccessibilityService {
             }
             @Override public void onLongPress(MotionEvent e) { open(); }
             @Override public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
-                if (Math.abs(vx) > Math.abs(vy)) skip(vx < 0);
-                else if (vy < 0) { handler.removeCallbacks(close); rest(); }
-                else if (state == MUSIC) toggle();
+                if (Math.abs(vx) > Math.abs(vy)) {
+                    if (vx > 0) dismiss();
+                    else if (state == HIDDEN) restore();
+                    else if (state == MUSIC) skip(true);
+                } else if (vy < 0) {
+                    if (state == MINI) dismiss();
+                    else { handler.removeCallbacks(close); rest(); }
+                } else if (state == MUSIC) toggle();
                 else showMusic(true);
                 return true;
             }
@@ -119,35 +136,83 @@ public class IslandService extends AccessibilityService {
 
     // ---------- states ----------
 
-    // Hidden: nothing is drawn, only a small invisible touch area stays on the camera
+    // Return to the small pill if music is playing, otherwise hide
     private void rest() {
+        MediaController m = media();
+        if (!dismissed && isPlaying(m)) showMini(m);
+        else hide();
+    }
+
+    // Swipe right
+    private void dismiss() {
+        if (state == HIDDEN) return;
+        if (state == MESSAGE) { handler.removeCallbacks(close); rest(); return; }
+        dismissed = true;
+        handler.removeCallbacks(close);
+        hide();
+    }
+
+    // Swipe left on the camera
+    private void restore() {
+        dismissed = false;
+        MediaController m = media();
+        if (isSettled(m)) showMini(m);
+    }
+
+    // Nothing is drawn, only a small invisible touch area stays on the camera
+    private void hide() {
         if (state == HIDDEN) return;
         state = HIDDEN;
         shownKey = "";
         if (animator != null) animator.cancel();
         card.animate().cancel();
-        card.animate().alpha(0f).setDuration(200).withEndAction(() -> {
+        card.animate().alpha(0f).translationX(dp(80)).setStartDelay(0).setDuration(200).withEndAction(() -> {
             card.removeAllViews();
-            lp.width = dp(44);
-            lp.height = dp(30);
+            card.setTranslationX(0f);
+            lp.x = 0;
+            lp.width = dp(TOUCH_W);
+            lp.height = dp(TOUCH_H);
             if (instance != null) wm.updateViewLayout(card, lp);
         }).start();
+    }
+
+    // Full width of the screen minus the side gaps, in dp
+    private int wide() {
+        float density = getResources().getDisplayMetrics().density;
+        return Math.min(400, Math.round(getResources().getDisplayMetrics().widthPixels / density) - 2 * SIDE);
     }
 
     private void showMini(MediaController m) {
         target = m.getSessionActivity();
         Bitmap art = art(m);
         int accent = accent(art);
-        LinearLayout row = row(5, 4);
-        row.addView(picture(art, "\u266A", accent, 20), new LinearLayout.LayoutParams(dp(20), dp(20)));
-        row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
-        if (isPlaying(m)) {
-            row.addView(new Bars(this, accent), new LinearLayout.LayoutParams(dp(18), dp(14)));
-        } else {
-            row.addView(label("\u23F8\uFE0E", 12, accent, true));
-        }
-        apply(MINI, row, 76, 30, accent);
-        closeAfter(4000);
+        LinearLayout row = row(7, 4);
+
+        LinearLayout left = row(0, 0);
+        left.addView(picture(art, "\u266A", accent, 26), new LinearLayout.LayoutParams(dp(26), dp(26)));
+        TextView name = label(title(m), 12, Color.WHITE, true);
+        name.setPadding(dp(8), 0, 0, 0);
+        left.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(left, new LinearLayout.LayoutParams(0, -1, 1));
+
+        // Empty space around the camera
+        row.addView(new View(this), new LinearLayout.LayoutParams(dp(44), 1));
+
+        LinearLayout right = row(0, 0);
+        TextView who = label(isPlaying(m) ? artist(m) : "Paused", 11, 0xFFAAAAAA, false);
+        who.setGravity(Gravity.END);
+        who.setPadding(0, 0, dp(8), 0);
+        right.addView(who, new LinearLayout.LayoutParams(0, -2, 1));
+        if (isPlaying(m)) right.addView(new Bars(this, accent), new LinearLayout.LayoutParams(dp(22), dp(18)));
+        else right.addView(label("\u23F8\uFE0E", 14, accent, true));
+        row.addView(right, new LinearLayout.LayoutParams(0, -1, 1));
+
+        // Update in place if already showing, so it does not flash
+        if (state == MINI) swap(row, accent);
+        else apply(MINI, row, wide(), 36, accent);
+        shownKey = key(m);
+        if (isPlaying(m)) handler.removeCallbacks(close);
+        else closeAfter(4000);
     }
 
     private void showMusic(boolean animate) {
@@ -194,7 +259,7 @@ public class IslandService extends AccessibilityService {
         controls.addView(button("⏭︎", 22, () -> skip(true)));
         box.addView(controls, new LinearLayout.LayoutParams(-1, dp(46)));
 
-        if (animate || state != MUSIC) apply(MUSIC, box, 340, 200, accent);
+        if (animate || state != MUSIC) apply(MUSIC, box, wide(), 206, accent);
         else swap(box, accent);
         shownKey = key(m);
         updateProgress();
@@ -227,7 +292,7 @@ public class IslandService extends AccessibilityService {
         t.setMaxLines(2);
         words.addView(t);
         row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
-        apply(MESSAGE, row, 340, 104, accent);
+        apply(MESSAGE, row, wide(), 108, accent);
         shownKey = "";
         closeAfter(4500);
     }
@@ -246,7 +311,7 @@ public class IslandService extends AccessibilityService {
         p.setProgressTintList(ColorStateList.valueOf(accent));
         box.addView(p, new LinearLayout.LayoutParams(-1, dp(10)));
         target = null;
-        apply(MESSAGE, box, 300, 98, accent);
+        apply(MESSAGE, box, wide(), 98, accent);
         ValueAnimator a = ValueAnimator.ofInt(0, level);
         a.setDuration(900);
         a.addUpdateListener(v -> p.setProgress((int) v.getAnimatedValue()));
@@ -273,12 +338,14 @@ public class IslandService extends AccessibilityService {
         state = next;
         card.animate().cancel();
         card.setAlpha(1f);
+        card.setTranslationX(0f);
         swap(content, accent);
         bg.setCornerRadius(dp(Math.min(h / 2, 34)));
         content.setAlpha(0f);
         content.animate().alpha(1f).setStartDelay(120).setDuration(180).start();
         if (animator != null) animator.cancel();
         final int fromW = lp.width, fromH = lp.height, toW = dp(w), toH = dp(h);
+        final int fromX = lp.x, toX = 0;
         animator = ValueAnimator.ofFloat(0f, 1f);
         animator.setDuration(380);
         animator.setInterpolator(new OvershootInterpolator(1.1f));
@@ -287,6 +354,7 @@ public class IslandService extends AccessibilityService {
             float f = (float) a.getAnimatedValue();
             lp.width = Math.max(1, Math.round(fromW + (toW - fromW) * f));
             lp.height = Math.max(1, Math.round(fromH + (toH - fromH) * f));
+            lp.x = Math.round(fromX + (toX - fromX) * f);
             wm.updateViewLayout(card, lp);
         });
         animator.start();
