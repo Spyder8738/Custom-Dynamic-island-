@@ -50,7 +50,8 @@ public class IslandService extends AccessibilityService {
 
     // Root: status bar icons hidden while the island is visible. Edit this list to taste.
     private static final String HIDE_ICONS =
-            "bluetooth,volume,mute,zen,alarm_clock,headset,vpn,hotspot,nfc,location,volte,vowifi,hd,network_speed";
+            "bluetooth,bluetooth_handsfree_battery,bluetooth_battery,mobile,volte,vowifi,ims_volte,ims_vowifi,hd,"
+            + "volume,mute,zen,alarm_clock,headset,vpn,hotspot,nfc,location,network_speed";
     private final java.util.concurrent.ExecutorService shell =
             java.util.concurrent.Executors.newSingleThreadExecutor();
     private boolean iconsHidden;
@@ -368,7 +369,9 @@ public class IslandService extends AccessibilityService {
 
     private void apply(int next, View content, int w, int h, int accent) {
         state = next;
-        hideIcons();
+        // The open player sits below the status bar, so the icons can stay
+        if (next == MUSIC) restoreIcons();
+        else hideIcons();
         card.animate().cancel();
         card.setAlpha(1f);
         card.setTranslationX(0f);
