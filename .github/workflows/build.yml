@@ -1,0 +1,50 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Arrange files
+        run: |
+          mkdir -p app/src/main/java/com/my/island app/src/main/res/xml
+          cp AndroidManifest.xml app/src/main/
+          cp *.java app/src/main/java/com/my/island/
+          cp island.xml app/src/main/res/xml/
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "MyIsland"
+          include ':app'
+          EOF
+          echo "plugins { id 'com.android.application' version '8.5.2' apply false }" > build.gradle
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.my.island'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.my.island'
+                  minSdk 30
+                  targetSdk 33
+                  versionCode 1
+                  versionName '0.1'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyIsland-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
